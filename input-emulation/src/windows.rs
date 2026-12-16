@@ -134,7 +134,7 @@ fn rel_mouse(dx: i32, dy: i32) {
         mouseData: 0,
         dwFlags: MOUSEEVENTF_MOVE,
         time: 0,
-        dwExtraInfo: 0,
+        dwExtraInfo: input_event::KVMOPS_INJECTED_TAG,
     };
     send_mouse_input(mi);
 }
@@ -170,7 +170,7 @@ fn mouse_button(button: u32, state: u32) {
         mouseData: mouse_data,
         dwFlags: dw_flags,
         time: 0,
-        dwExtraInfo: 0,
+        dwExtraInfo: input_event::KVMOPS_INJECTED_TAG,
     };
     send_mouse_input(mi);
 }
@@ -188,7 +188,7 @@ fn scroll(axis: u8, value: i32) {
         mouseData: value as u32,
         dwFlags: event_type,
         time: 0,
-        dwExtraInfo: 0,
+        dwExtraInfo: input_event::KVMOPS_INJECTED_TAG,
     };
     send_mouse_input(mi);
 }
@@ -212,7 +212,7 @@ fn key_event(key: u32, state: u8) {
         wScan: scancode,
         dwFlags: flags,
         time: 0,
-        dwExtraInfo: 0,
+        dwExtraInfo: input_event::KVMOPS_INJECTED_TAG,
     };
     send_keyboard_input(ki);
 }

@@ -19,6 +19,8 @@ use toml_edit::{self, DocumentMut};
 use lan_mouse_cli::CliArgs;
 use lan_mouse_ipc::{DEFAULT_PORT, Position};
 
+use crate::policy::{Access, Policy};
+
 use input_event::scancode::{
     self,
     Linux::{KeyLeftAlt, KeyLeftCtrl, KeyLeftMeta, KeyLeftShift},
@@ -69,6 +71,10 @@ struct ConfigToml {
     cert_path: Option<PathBuf>,
     clients: Option<Vec<TomlClient>>,
     authorized_fingerprints: Option<HashMap<String, String>>,
+    /// KVMOps: access level for authorized peers without an entry in `access`
+    default_access: Option<Access>,
+    /// KVMOps: per-fingerprint access level (full | mouse | blocked)
+    access: Option<HashMap<String, Access>>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Eq, PartialEq)]
@@ -451,6 +457,20 @@ impl Config {
             .as_ref()
             .and_then(|c| c.authorized_fingerprints.clone())
             .unwrap_or_default()
+    }
+
+    /// KVMOps access policy (who may type where), enforced on this receiving device.
+    /// Peers without an entry get `default_access`, which defaults to `blocked`.
+    pub fn policy(&self) -> Policy {
+        let c = self.config_toml.as_ref();
+        let default = c.and_then(|c| c.default_access).unwrap_or(Access::Blocked);
+        let peers = c
+            .and_then(|c| c.access.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(k, v)| (k.to_lowercase(), v))
+            .collect();
+        Policy::new(default, peers)
     }
 
     /// path to certificate

@@ -120,6 +120,8 @@ thread_local! {
     static ENTRY_POINT: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
     /// previous mouse position
     static PREV_POS: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+    /// KVMOps: set while checking a barrier crossing caused by emulated (peer) input
+    static INJECTED_ACTIVATION: Cell<bool> = const { Cell::new(false) };
     /// displays and generation counter
     static DISPLAYS: RefCell<(Vec<RECT>, i32)> = const { RefCell::new((Vec::new(), 0)) };
 }
@@ -299,12 +301,35 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
     /* notify main thread */
     log::debug!("ENTERED @ {prev_pos:?} -> {curr_pos:?}");
     let active = ACTIVE_CLIENT.get().expect("active client");
-    blocking_send_event(active, CaptureEvent::Begin);
+    let begin = if INJECTED_ACTIVATION.get() {
+        CaptureEvent::BeginInjected
+    } else {
+        CaptureEvent::Begin
+    };
+    blocking_send_event(active, begin);
 
     ret
 }
 
+/// KVMOps: true for input that Lan Mouse itself emulated (received from a peer).
+/// Such input is passed to local applications but never captured or forwarded.
+fn is_kvmops_injected(extra_info: usize) -> bool {
+    extra_info == input_event::KVMOPS_INJECTED_TAG
+}
+
 unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if ncode >= 0 {
+        let ll: MSLLHOOKSTRUCT = unsafe { *(lparam.0 as *const MSLLHOOKSTRUCT) };
+        if is_kvmops_injected(ll.dwExtraInfo) {
+            // Input from a peer may still hit a barrier (that is how the cursor goes
+            // back to the peer it came from), but it is never forwarded itself.
+            // The capture task releases a forwarding barrier hit this way.
+            INJECTED_ACTIVATION.set(true);
+            check_client_activation(wparam, lparam);
+            INJECTED_ACTIVATION.set(false);
+            return unsafe { CallNextHookEx(None, ncode, wparam, lparam) };
+        }
+    }
     let active = check_client_activation(wparam, lparam);
 
     /* no client was active */
@@ -332,6 +357,12 @@ unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
 }
 
 unsafe extern "system" fn kybrd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if ncode >= 0 {
+        let ll: KBDLLHOOKSTRUCT = unsafe { *(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        if is_kvmops_injected(ll.dwExtraInfo) {
+            return unsafe { CallNextHookEx(None, ncode, wparam, lparam) };
+        }
+    }
     /* get active client if any */
     let Some(client) = ACTIVE_CLIENT.get() else {
         return CallNextHookEx(None, ncode, wparam, lparam);

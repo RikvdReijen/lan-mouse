@@ -39,6 +39,9 @@ pub type CaptureHandle = u64;
 pub enum CaptureEvent {
     /// capture on this capture handle is now active
     Begin,
+    /// KVMOps: a barrier was crossed by input that was itself received from a peer
+    /// (emulated). Only valid for returning to that peer; never for forwarding on.
+    BeginInjected,
     /// input event coming from capture handle
     Input(Event),
 }
@@ -47,6 +50,7 @@ impl Display for CaptureEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CaptureEvent::Begin => write!(f, "begin capture"),
+            CaptureEvent::BeginInjected => write!(f, "begin capture (by peer input)"),
             CaptureEvent::Input(e) => write!(f, "{e}"),
         }
     }

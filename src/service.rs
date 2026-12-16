@@ -7,6 +7,7 @@ use crate::{
     dns::{DnsEvent, DnsResolver},
     emulation::{Emulation, EmulationEvent},
     listen::{LanMouseListener, ListenerCreationError},
+    policy::Policy,
 };
 use futures::StreamExt;
 use lan_mouse_ipc::{
@@ -48,6 +49,8 @@ pub struct Service {
     frontend_listener: AsyncFrontendListener,
     /// authorized public key sha256 fingerprints
     authorized_keys: Arc<RwLock<HashMap<String, String>>>,
+    /// KVMOps access policy, shared with the emulation (receiving) side
+    policy: Arc<RwLock<Policy>>,
     /// (outgoing) client information
     client_manager: ClientManager,
     /// current port
@@ -100,7 +103,8 @@ impl Service {
         let capture_backend = config.capture_backend().map(|b| b.into());
         let capture = Capture::new(capture_backend, conn, config.release_bind());
         let emulation_backend = config.emulation_backend().map(|b| b.into());
-        let emulation = Emulation::new(emulation_backend, listener);
+        let policy = Arc::new(RwLock::new(config.policy()));
+        let emulation = Emulation::new(emulation_backend, listener, policy.clone());
 
         // create dns resolver
         let resolver = DnsResolver::new()?;
@@ -113,6 +117,7 @@ impl Service {
             frontend_listener,
             resolver,
             authorized_keys,
+            policy,
             public_key_fingerprint,
             client_manager,
             frontend_event_pending: Default::default(),
@@ -264,6 +269,7 @@ impl Service {
             .write()
             .unwrap()
             .clone_from(&authorized_keys);
+        *self.policy.write().expect("lock") = self.config.policy();
         self.sync_frontend();
     }
 

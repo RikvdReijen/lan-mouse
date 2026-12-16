@@ -38,6 +38,12 @@ pub enum KeyboardEvent {
     },
 }
 
+/// KVMOps: tag put on every input event that Lan Mouse emulates (Windows `dwExtraInfo`).
+/// Capture ignores tagged events, so input received from a peer can never be forwarded
+/// on to a third device ("no chained hops"): if the MSI may type into the Asus but not into
+/// the DeepCool, the MSI's input arriving on the Asus must not cross the Asus's edges.
+pub const KVMOPS_INJECTED_TAG: usize = 0x4B56_4D4F; // "KVMO"
+
 #[derive(PartialEq, Debug, Clone, Copy)]
 pub enum Event {
     /// pointer event (motion / button / axis)

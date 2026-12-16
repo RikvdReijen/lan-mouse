@@ -339,6 +339,10 @@ impl CaptureTask {
         let (handle, event) = event;
         log::trace!("({handle}): {event:?}");
 
+        // KVMOps: a barrier crossed by input that came from a peer.
+        let injected = event == CaptureEvent::BeginInjected;
+        let event = if injected { CaptureEvent::Begin } else { event };
+
         if capture.keys_pressed(&self.release_bind.borrow()) {
             log::info!("releasing capture: release-bind pressed");
             return self.release_capture(capture).await;
@@ -362,6 +366,14 @@ impl CaptureTask {
             return Ok(());
         }
 
+        // KVMOps "no chained hops": input received from one peer must never be
+        // forwarded to another device, whatever this device's own rules are.
+        if injected {
+            log::info!("policy: not forwarding peer input to another device (no chained hops)");
+            capture.release().await?;
+            return Ok(());
+        }
+
         // activated a new client
         if event == CaptureEvent::Begin && Some(handle) != self.active_client {
             self.state = State::WaitingForAck;
@@ -374,7 +386,7 @@ impl CaptureTask {
         let opposite_pos = to_proto_pos(self.get_pos(handle).opposite());
 
         let event = match event {
-            CaptureEvent::Begin => ProtoEvent::Enter(opposite_pos),
+            CaptureEvent::Begin | CaptureEvent::BeginInjected => ProtoEvent::Enter(opposite_pos),
             CaptureEvent::Input(e) => match self.state {
                 // connection not acknowledged, repeat `Enter` event
                 State::WaitingForAck => ProtoEvent::Enter(opposite_pos),

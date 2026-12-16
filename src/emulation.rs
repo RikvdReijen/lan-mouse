@@ -1,5 +1,6 @@
 use crate::config::local_commit;
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
+use crate::policy::Policy;
 use futures::StreamExt;
 use input_emulation::{EmulationHandle, InputEmulation, InputEmulationError};
 use input_event::Event;
@@ -10,6 +11,7 @@ use std::{
     collections::HashMap,
     net::SocketAddr,
     rc::Rc,
+    sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -77,6 +79,7 @@ impl Emulation {
     pub(crate) fn new(
         backend: Option<input_emulation::Backend>,
         listener: LanMouseListener,
+        policy: Arc<RwLock<Policy>>,
     ) -> Self {
         let emulation_proxy = EmulationProxy::new(backend);
         let (request_tx, request_rx) = channel();
@@ -86,6 +89,8 @@ impl Emulation {
             emulation_proxy,
             request_rx,
             event_tx,
+            policy,
+            peer_fingerprints: HashMap::new(),
         };
         let task = spawn_local(emulation_task.run());
         Self {
@@ -134,9 +139,22 @@ struct ListenTask {
     emulation_proxy: EmulationProxy,
     request_rx: Receiver<EmulationRequest>,
     event_tx: Sender<EmulationEvent>,
+    /// KVMOps: who may type where (enforced here, on the receiving side)
+    policy: Arc<RwLock<Policy>>,
+    /// fingerprint per connected peer, so input events need no async lookup
+    peer_fingerprints: HashMap<SocketAddr, String>,
 }
 
 impl ListenTask {
+    async fn fingerprint(&mut self, addr: SocketAddr) -> Option<String> {
+        if let Some(fp) = self.peer_fingerprints.get(&addr) {
+            return Some(fp.clone());
+        }
+        let fp = self.listener.get_certificate_fingerprint(addr).await?;
+        self.peer_fingerprints.insert(addr, fp.clone());
+        Some(fp)
+    }
+
     async fn run(mut self) {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         let mut last_response = HashMap::new();
@@ -149,8 +167,15 @@ impl ListenTask {
                         last_response.insert(addr, Instant::now());
                         match event {
                             ProtoEvent::Enter(pos) => {
-                                if let Some(fingerprint) = self.listener.get_certificate_fingerprint(addr).await {
-                                    log::info!("releasing capture: {addr} entered this device");
+                                if let Some(fingerprint) = self.fingerprint(addr).await {
+                                    let access = self.policy.read().expect("lock").access(&fingerprint);
+                                    if !access.allows_enter() {
+                                        // KVMOps: blocked peer. Bounce the cursor back at the edge.
+                                        log::info!("policy: {addr} ({fingerprint}) is blocked, bouncing");
+                                        self.listener.reply(addr, ProtoEvent::Leave(0)).await;
+                                        continue;
+                                    }
+                                    log::info!("releasing capture: {addr} entered this device ({access:?})");
                                     self.event_tx.send(EmulationEvent::ReleaseNotify).expect("channel closed");
                                     self.listener.reply(addr, ProtoEvent::Ack(0)).await;
                                     self.event_tx.send(EmulationEvent::Entered{addr, pos: to_ipc_pos(pos), fingerprint}).expect("channel closed");
@@ -160,7 +185,17 @@ impl ListenTask {
                                 self.emulation_proxy.remove(addr);
                                 self.listener.reply(addr, ProtoEvent::Ack(0)).await;
                             }
-                            ProtoEvent::Input(event) => self.emulation_proxy.consume(event, addr),
+                            ProtoEvent::Input(event) => {
+                                let allowed = match self.fingerprint(addr).await {
+                                    Some(fp) => self.policy.read().expect("lock").allows(&fp, &event),
+                                    None => false,
+                                };
+                                if allowed {
+                                    self.emulation_proxy.consume(event, addr);
+                                } else {
+                                    log::trace!("policy: dropped {event} from {addr}");
+                                }
+                            }
                             ProtoEvent::Ping => self.listener.reply(addr, ProtoEvent::Pong(self.emulation_proxy.emulation_active.get())).await,
                             // Peer's version handshake. Echo our own
                             // commit back so the peer's connect-side
@@ -181,6 +216,7 @@ impl ListenTask {
                         }
                     }
                     Some(ListenEvent::Accept { addr, fingerprint }) => {
+                        self.peer_fingerprints.insert(addr, fingerprint.clone());
                         self.event_tx.send(EmulationEvent::Connected { addr, fingerprint }).expect("channel closed");
                     }
                     Some(ListenEvent::Rejected { fingerprint }) => {
@@ -211,6 +247,7 @@ impl ListenTask {
                         if instant.elapsed() > Duration::from_secs(1) {
                             log::warn!("releasing keys: {addr} not responding!");
                             self.emulation_proxy.remove(addr);
+                            self.peer_fingerprints.remove(&addr);
                             self.event_tx.send(EmulationEvent::Disconnected { addr }).expect("channel closed");
                             false
                         } else {

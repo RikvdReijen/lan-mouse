@@ -1,4 +1,5 @@
 use crate::config::local_commit;
+use crate::leader::{self, Leader};
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
 use crate::policy::Policy;
 use futures::StreamExt;
@@ -91,6 +92,7 @@ impl Emulation {
             event_tx,
             policy,
             peer_fingerprints: HashMap::new(),
+            leader: Leader::default(),
         };
         let task = spawn_local(emulation_task.run());
         Self {
@@ -143,6 +145,8 @@ struct ListenTask {
     policy: Arc<RwLock<Policy>>,
     /// fingerprint per connected peer, so input events need no async lookup
     peer_fingerprints: HashMap<SocketAddr, String>,
+    /// KVMOps: the peer that jumped here last is in control
+    leader: Leader,
 }
 
 impl ListenTask {
@@ -175,6 +179,17 @@ impl ListenTask {
                                         self.listener.reply(addr, ProtoEvent::Leave(0)).await;
                                         continue;
                                     }
+                                    match self.leader.enter(addr, Instant::now()) {
+                                        leader::Enter::Stale => continue,
+                                        leader::Enter::Leads { replaced: Some(old) } => {
+                                            // KVMOps: latest jump leads. Release the old peer's
+                                            // keys and send its cursor home.
+                                            log::info!("latest jump leads: {addr} takes over from {old}");
+                                            self.emulation_proxy.remove(old);
+                                            self.listener.reply(old, ProtoEvent::Leave(0)).await;
+                                        }
+                                        leader::Enter::Leads { replaced: None } => {}
+                                    }
                                     log::info!("releasing capture: {addr} entered this device ({access:?})");
                                     self.event_tx.send(EmulationEvent::ReleaseNotify).expect("channel closed");
                                     self.listener.reply(addr, ProtoEvent::Ack(0)).await;
@@ -182,6 +197,7 @@ impl ListenTask {
                                 }
                             }
                             ProtoEvent::Leave(_) => {
+                                self.leader.leave(addr);
                                 self.emulation_proxy.remove(addr);
                                 self.listener.reply(addr, ProtoEvent::Ack(0)).await;
                             }
@@ -190,10 +206,16 @@ impl ListenTask {
                                     Some(fp) => self.policy.read().expect("lock").allows(&fp, &event),
                                     None => false,
                                 };
-                                if allowed {
-                                    self.emulation_proxy.consume(event, addr);
-                                } else {
+                                if !allowed {
                                     log::trace!("policy: dropped {event} from {addr}");
+                                    continue;
+                                }
+                                match self.leader.input(addr, Instant::now()) {
+                                    leader::Input::Accept => self.emulation_proxy.consume(event, addr),
+                                    leader::Input::Drop { remind: true } => {
+                                        self.listener.reply(addr, ProtoEvent::Leave(0)).await;
+                                    }
+                                    leader::Input::Drop { remind: false } => {}
                                 }
                             }
                             ProtoEvent::Ping => self.listener.reply(addr, ProtoEvent::Pong(self.emulation_proxy.emulation_active.get())).await,
@@ -248,6 +270,7 @@ impl ListenTask {
                             log::warn!("releasing keys: {addr} not responding!");
                             self.emulation_proxy.remove(addr);
                             self.peer_fingerprints.remove(&addr);
+                            self.leader.disconnected(addr);
                             self.event_tx.send(EmulationEvent::Disconnected { addr }).expect("channel closed");
                             false
                         } else {
@@ -485,5 +508,123 @@ impl<T> Drop for DropGuard<T> {
         self.tx
             .send(self.on_drop.take().expect("item"))
             .expect("channel closed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::certificate_fingerprint;
+    use crate::policy::Access;
+    use input_event::PointerEvent;
+    use lan_mouse_proto::MAX_EVENT_SIZE;
+    use tokio::{net::UdpSocket, time::timeout};
+    use webrtc_dtls::{
+        config::{Config, ExtendedMasterSecretType},
+        conn::DTLSConn,
+        crypto::Certificate,
+    };
+    use webrtc_util::Conn;
+
+    struct Peer(DTLSConn);
+
+    impl Peer {
+        async fn connect(port: u16, cert: Certificate) -> Self {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+            socket.connect(("127.0.0.1", port)).await.expect("connect");
+            let config = Config {
+                certificates: vec![cert],
+                server_name: "ignored".to_owned(),
+                insecure_skip_verify: true,
+                extended_master_secret: ExtendedMasterSecretType::Require,
+                ..Default::default()
+            };
+            let conn = DTLSConn::new(Arc::new(socket), config, true, None).await;
+            Self(conn.expect("dtls"))
+        }
+
+        async fn send(&self, event: ProtoEvent) {
+            let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = event.into();
+            self.0.send(&buf[..len]).await.expect("send");
+        }
+
+        async fn motion(&self) {
+            let motion = PointerEvent::Motion {
+                time: 0,
+                dx: 1.,
+                dy: 0.,
+            };
+            self.send(ProtoEvent::Input(Event::Pointer(motion))).await;
+        }
+
+        /// next reply, None if there is none for a while
+        async fn reply(&self) -> Option<ProtoEvent> {
+            let mut buf = [0u8; MAX_EVENT_SIZE];
+            let recv = timeout(Duration::from_millis(150), self.0.recv(&mut buf)).await;
+            recv.ok().map(|r| {
+                r.expect("recv");
+                buf.try_into().expect("event")
+            })
+        }
+    }
+
+    /// Two real (DTLS) peers and one receiving device: the one that jumped in last is in control.
+    #[tokio::test]
+    async fn latest_jump_sends_the_previous_peer_home() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let cert =
+                    || Certificate::generate_self_signed(["ignored".to_owned()]).expect("cert");
+                let (device, asus, msi, blocked) = (cert(), cert(), cert(), cert());
+                let names = [&asus, &msi, &blocked].map(certificate_fingerprint);
+                let access = |i: usize, a| (names[i].clone(), a);
+                let policy = Policy::new(
+                    Access::Blocked,
+                    HashMap::from([access(0, Access::Full), access(1, Access::Full)]),
+                );
+                let authorized = names.iter().map(|n| (n.clone(), n.clone())).collect();
+
+                let free = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+                let port = free.local_addr().expect("addr").port();
+                drop(free);
+                let listener =
+                    LanMouseListener::new(port, device, Arc::new(RwLock::new(authorized)));
+                let _emulation = Emulation::new(
+                    Some(input_emulation::Backend::Dummy),
+                    listener.await.expect("listener"),
+                    Arc::new(RwLock::new(policy)),
+                );
+
+                let asus = Peer::connect(port, asus).await;
+                let msi = Peer::connect(port, msi).await;
+                let blocked = Peer::connect(port, blocked).await;
+
+                asus.send(ProtoEvent::Enter(Position::Top)).await;
+                assert!(matches!(asus.reply().await, Some(ProtoEvent::Ack(_))));
+                asus.motion().await;
+                assert!(asus.reply().await.is_none());
+
+                // a blocked peer is bounced and takes nothing over
+                blocked.send(ProtoEvent::Enter(Position::Left)).await;
+                assert!(matches!(blocked.reply().await, Some(ProtoEvent::Leave(_))));
+                assert!(asus.reply().await.is_none());
+
+                // the MSI jumps in: it gets control, the Asus is sent home
+                msi.send(ProtoEvent::Enter(Position::Left)).await;
+                assert!(matches!(msi.reply().await, Some(ProtoEvent::Ack(_))));
+                assert!(matches!(asus.reply().await, Some(ProtoEvent::Leave(_))));
+
+                // as if that Leave got lost: the Asus keeps sending and is told again
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                asus.motion().await;
+                assert!(matches!(asus.reply().await, Some(ProtoEvent::Leave(_))));
+                assert!(msi.reply().await.is_none());
+
+                // a new jump from the Asus leads again
+                asus.send(ProtoEvent::Enter(Position::Top)).await;
+                assert!(matches!(asus.reply().await, Some(ProtoEvent::Ack(_))));
+                assert!(matches!(msi.reply().await, Some(ProtoEvent::Leave(_))));
+            })
+            .await;
     }
 }

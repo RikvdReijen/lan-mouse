@@ -197,7 +197,9 @@ impl ListenTask {
                                 }
                             }
                             ProtoEvent::Leave(_) => {
-                                self.leader.leave(addr);
+                                if self.leader.leave(addr) {
+                                    input_capture::peer_left();
+                                }
                                 self.emulation_proxy.remove(addr);
                                 self.listener.reply(addr, ProtoEvent::Ack(0)).await;
                             }

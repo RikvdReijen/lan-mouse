@@ -68,6 +68,8 @@ struct ConfigToml {
     emulation_backend: Option<EmulationBackend>,
     port: Option<u16>,
     release_bind: Option<Vec<scancode::Linux>>,
+    /// KVMOps: hide the cursor of this device while the mouse is used on another one
+    hide_cursor: Option<bool>,
     cert_path: Option<PathBuf>,
     clients: Option<Vec<TomlClient>>,
     authorized_fingerprints: Option<HashMap<String, String>>,
@@ -518,6 +520,12 @@ impl Config {
             .as_ref()
             .and_then(|c| c.release_bind.clone())
             .unwrap_or(Vec::from_iter(DEFAULT_RELEASE_KEYS.iter().cloned()))
+    }
+
+    /// KVMOps: hide the cursor of this device while the mouse is used on another one
+    pub fn hide_cursor(&self) -> bool {
+        let c = self.config_toml.as_ref();
+        c.and_then(|c| c.hide_cursor).unwrap_or(false)
     }
 
     /// set configured clients

@@ -33,6 +33,20 @@ mod x11;
 /// fallback input capture (does not produce events)
 mod dummy;
 
+/// KVMOps: hide the cursor of this device while the mouse is used on another one (Windows only)
+pub fn set_hide_cursor(enabled: bool) {
+    #[cfg(windows)]
+    windows::cursor::set_enabled(enabled);
+    #[cfg(not(windows))]
+    let _ = enabled;
+}
+
+/// KVMOps: a peer took its cursor away from this device; show it again when it is moved here
+pub fn peer_left() {
+    #[cfg(windows)]
+    windows::cursor::hide();
+}
+
 pub type CaptureHandle = u64;
 
 #[derive(Copy, Clone, Debug, PartialEq)]

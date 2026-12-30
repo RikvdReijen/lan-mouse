@@ -79,10 +79,13 @@ impl Leader {
 
     /// The peer left. Its record as a replaced peer stays: the `Leave` can overtake older
     /// packets, and those must not count as a new jump.
-    pub(crate) fn leave(&mut self, addr: SocketAddr) {
-        if self.current == Some(addr) {
+    /// true if this peer had the lead
+    pub(crate) fn leave(&mut self, addr: SocketAddr) -> bool {
+        let led = self.current == Some(addr);
+        if led {
             self.current = None;
         }
+        led
     }
 
     pub(crate) fn disconnected(&mut self, addr: SocketAddr) {

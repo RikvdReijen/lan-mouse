@@ -7,8 +7,11 @@ use std::pin::Pin;
 use std::task::ready;
 use tokio::sync::mpsc::{Receiver, channel};
 
+use windows::Win32::System::Threading::{GetCurrentProcess, HIGH_PRIORITY_CLASS, SetPriorityClass};
+
 use super::{Capture, CaptureError, CaptureEvent, Position};
 
+pub(crate) mod cursor;
 mod display_util;
 mod event_thread;
 
@@ -41,7 +44,14 @@ impl Capture for WindowsInputCapture {
 
 impl WindowsInputCapture {
     pub(crate) fn new() -> Self {
-        let (event_tx, event_rx) = channel(10);
+        // KVMOps: the hooks drop events when this is full. 10 was too small on a busy PC, and a
+        // dropped key-up leaves that key stuck on the other device.
+        let (event_tx, event_rx) = channel(1024);
+        // the hooks delay all input of this PC while they wait for processor time
+        if let Err(e) = unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) } {
+            log::warn!("could not raise the priority: {e}");
+        }
+        cursor::init();
         let event_thread = EventThread::new(event_tx);
         Self {
             event_thread,

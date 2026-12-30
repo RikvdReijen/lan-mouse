@@ -392,6 +392,9 @@ To create this file you can copy the following example config:
 # configure release bind
 release_bind = [ "KeyA", "KeyS", "KeyD", "KeyF" ]
 
+# hide the cursor of this device while the mouse is used on another one (Windows only, defaults to false)
+hide_cursor = true
+
 # optional port (defaults to 4242)
 port = 4242
 

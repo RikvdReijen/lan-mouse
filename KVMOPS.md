@@ -28,5 +28,14 @@ came from), but a forwarding barrier hit by peer input is released at once
 holds even if the Asus cursor, driven by the MSI, crosses the Asus's edge towards the DeepCool.
 Other platforms don't emit `BeginInjected` yet.
 
+## Latest jump leads (`src/leader.rs`)
+One peer at a time controls a device: the one whose cursor crossed into it last. The peer it replaces has its
+held keys released and gets a `Leave`, so its cursor goes back to its own screen. Input from a replaced peer is
+dropped, and it is told to leave again (at most every 250 ms) in case that `Leave` was lost. A blocked peer never
+takes over. This is decided on the receiving device, so senders need no update.
+
+It only works between Lan Mouse devices. Don't let another program (Deskflow) use the same screen edge: neither
+knows about the other, and the cursor gets stuck.
+
 ## Build (Windows, no GTK)
 `cargo build --release --no-default-features`. Tests: `cargo test --release --no-default-features`.

@@ -7,6 +7,7 @@ mod crypto;
 mod dns;
 mod emulation;
 pub mod emulation_test;
+mod leader;
 mod listen;
 pub mod policy;
 pub mod service;

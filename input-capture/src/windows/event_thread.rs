@@ -31,7 +31,7 @@ use input_event::{
     scancode::{self, Linux},
 };
 
-use super::{CaptureEvent, Position, display_util};
+use super::{CaptureEvent, Position, cursor, display_util};
 
 pub(crate) struct EventThread {
     request_buffer: Arc<Mutex<Vec<ClientUpdate>>>,
@@ -122,6 +122,8 @@ thread_local! {
     static PREV_POS: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
     /// KVMOps: set while checking a barrier crossing caused by emulated (peer) input
     static INJECTED_ACTIVATION: Cell<bool> = const { Cell::new(false) };
+    /// KVMOps: the active client was entered by emulated (peer) input
+    static ACTIVE_IS_INJECTED: Cell<bool> = const { Cell::new(false) };
     /// displays and generation counter
     static DISPLAYS: RefCell<(Vec<RECT>, i32)> = const { RefCell::new((Vec::new(), 0)) };
 }
@@ -231,7 +233,10 @@ fn start_routine(
             match msg.wParam.0 {
                 x if x == RequestType::Exit as usize => break,
                 x if x == RequestType::Release as usize => {
-                    ACTIVE_CLIENT.take();
+                    // after a crossing by peer input it stays hidden: that cursor went home
+                    if ACTIVE_CLIENT.take().is_some() && !ACTIVE_IS_INJECTED.get() {
+                        cursor::show();
+                    }
                 }
                 x if x == RequestType::ClientUpdate as usize => {
                     let requests = {
@@ -283,11 +288,13 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
     });
 
     let Some(pos) = entered else {
+        cursor::show(); // moved here, by hand or by a peer
         return ret;
     };
 
     /* check if a client is registered for the barrier */
     if !CLIENTS.with_borrow(|clients| clients.contains(&pos)) {
+        cursor::show();
         return ret;
     }
 
@@ -297,6 +304,8 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
         display_util::clamp_to_display_bounds(displays, prev_pos, curr_pos)
     });
     ENTRY_POINT.replace(entry_point);
+    ACTIVE_IS_INJECTED.set(INJECTED_ACTIVATION.get());
+    cursor::hide();
 
     /* notify main thread */
     log::debug!("ENTERED @ {prev_pos:?} -> {curr_pos:?}");
@@ -458,6 +467,7 @@ fn update_clients(request: ClientUpdate) {
             if let Some(active_pos) = ACTIVE_CLIENT.get() {
                 if pos == active_pos {
                     let _ = ACTIVE_CLIENT.take();
+                    cursor::show();
                 }
             }
             CLIENTS.with_borrow_mut(|clients| clients.remove(&pos));

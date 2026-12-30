@@ -89,6 +89,7 @@ impl Capture {
             request_rx,
             release_bind: Rc::new(RefCell::new(release_bind)),
             state: Default::default(),
+            waiting_since: Instant::now(),
         };
         let task = spawn_local(capture_task.run());
         Self {
@@ -163,6 +164,9 @@ macro_rules! debounce {
     };
 }
 
+/// how long input may go nowhere while waiting for the other device to accept it
+const ACK_TIMEOUT: Duration = Duration::from_secs(2);
+
 struct CaptureTask {
     active_client: Option<CaptureHandle>,
     backend: Option<input_capture::Backend>,
@@ -173,6 +177,8 @@ struct CaptureTask {
     release_bind: Rc<RefCell<Vec<scancode::Linux>>>,
     request_rx: Receiver<CaptureRequest>,
     state: State,
+    /// when the active client was entered, to give up when it never acknowledges
+    waiting_since: Instant,
 }
 
 impl CaptureTask {
@@ -271,8 +277,12 @@ impl CaptureTask {
         &mut self,
         capture: &mut InputCapture,
     ) -> Result<(), InputCaptureError> {
+        // KVMOps: keeps the links to the active clients up, also when nobody crosses
+        let mut link_check = tokio::time::interval(Duration::from_secs(5));
+        link_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
+                _ = link_check.tick() => self.conn.connect_idle().await,
                 event = capture.next() => match event {
                     Some(event) => self.handle_capture_event(capture, event?).await?,
                     None => return Ok(()),
@@ -377,10 +387,20 @@ impl CaptureTask {
         // activated a new client
         if event == CaptureEvent::Begin && Some(handle) != self.active_client {
             self.state = State::WaitingForAck;
+            self.waiting_since = Instant::now();
             self.active_client.replace(handle);
             self.event_tx
                 .send(ICaptureEvent::ClientEntered(handle))
                 .expect("channel closed");
+        }
+
+        // KVMOps: connected, but the other device never says yes: don't keep swallowing input
+        if self.state == State::WaitingForAck
+            && self.active_client.is_some()
+            && self.waiting_since.elapsed() > ACK_TIMEOUT
+        {
+            log::warn!("releasing capture: client {handle} did not acknowledge");
+            return self.release_capture(capture).await;
         }
 
         let opposite_pos = to_proto_pos(self.get_pos(handle).opposite());
